@@ -622,7 +622,9 @@ func (w *worker) process(workerTask *workerTask) (processResponse, error) {
 				}
 			}
 
+			externalResponse := false
 			if !found {
+				externalResponse = true
 				result.externalRequest = true
 				candidateResponse, err = w.dohClient.DoH(request)
 				if err != nil {
@@ -636,24 +638,9 @@ func (w *worker) process(workerTask *workerTask) (processResponse, error) {
 					return result, fmt.Errorf("server failure %s %s: %w", request.Question.Type.Name(), request.Question.Name, err)
 				}
 
-				// TODO responses without at TTL will not be evicted from the cache, so not caching it for now
-				// TODO decide what to do with large responses
-				if len(candidateResponse.Answers) > 0 && len(candidateResponse.Answers) < 1000 {
-					for i := range candidateResponse.Answers {
-						if candidateResponse.Answers[i].TTL > w.config.MaxTTL {
-							candidateResponse.Answers[i].TTL = w.config.MaxTTL
-						}
-					}
-
-					w.cache.Set(key, &timedResponse{
-						time:     time.Now(),
-						response: candidateResponse,
-					})
-
-					candidateResponse = &Response{
-						Flags:     candidateResponse.Flags,
-						Questions: slices.Clone(candidateResponse.Questions),
-						Answers:   slices.Clone(candidateResponse.Answers),
+				for i := range candidateResponse.Answers {
+					if candidateResponse.Answers[i].TTL > w.config.MaxTTL {
+						candidateResponse.Answers[i].TTL = w.config.MaxTTL
 					}
 				}
 			}
@@ -688,6 +675,24 @@ func (w *worker) process(workerTask *workerTask) (processResponse, error) {
 						responseAllowed = false
 					}
 				}
+			}
+
+			// Only cache responses that passed the policy (and the sieve).
+			// Caching a denied response would keep serving the block from
+			// the cache -- with the default MaxTTL, for as long as the
+			// upstream chose -- even after the upstream returns an allowed
+			// answer again.
+			// TODO responses without at TTL will not be evicted from the cache, so not caching it for now
+			// TODO decide what to do with large responses
+			if responseAllowed && externalResponse && len(candidateResponse.Answers) > 0 && len(candidateResponse.Answers) < 1000 {
+				w.cache.Set(key, &timedResponse{
+					time:     time.Now(),
+					response: &Response{
+						Flags:     candidateResponse.Flags,
+						Questions: slices.Clone(candidateResponse.Questions),
+						Answers:   slices.Clone(candidateResponse.Answers),
+					},
+				})
 			}
 
 			if responseAllowed {
